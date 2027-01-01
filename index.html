@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#101820">
+  <title>ماهواره سه‌بعدی | WebAR</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin:0; width:100%; height:100%; overflow:hidden; background:#101820; font-family:Tahoma,Arial,sans-serif; }
+    #camera { position:fixed; inset:0; width:100%; height:100%; object-fit:cover; background:#101820; }
+    #three { position:fixed; inset:0; width:100%; height:100%; display:block; touch-action:none; }
+    #panel {
+      position:fixed; z-index:5; left:12px; right:12px; bottom: max(12px, env(safe-area-inset-bottom));
+      display:flex; flex-wrap:wrap; justify-content:center; align-items:center; gap:8px;
+      padding:10px; border-radius:16px; background:rgba(0,0,0,.58); color:white;
+      backdrop-filter: blur(8px);
+    }
+    button {
+      border:0; border-radius:10px; padding:11px 14px; color:#101820; background:#fff;
+      font-size:14px; font-weight:600; cursor:pointer;
+    }
+    button.primary { background:#f0b84b; }
+    #hint { width:100%; text-align:center; color:#fff; font-size:12px; line-height:1.7; }
+    #status {
+      position:fixed; z-index:6; top: max(12px, env(safe-area-inset-top)); left:12px; right:12px;
+      margin:auto; max-width:520px; text-align:center; padding:9px 12px; border-radius:12px;
+      color:white; background:rgba(0,0,0,.62); font-size:13px; line-height:1.6;
+    }
+    #status:empty { display:none; }
+    .hidden { display:none !important; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <video id="camera" autoplay playsinline muted></video>
+  <canvas id="three"></canvas>
+  <div id="status">برای شروع، دکمه فعال‌کردن دوربین را بزنید.</div>
+  <div id="panel">
+    <button class="primary" id="start">شروع و فعال‌کردن دوربین</button>
+    <button id="switch">تعویض دوربین</button>
+    <button id="reset">بازنشانی زاویه</button>
+    <button id="hide">پنهان‌کردن ماهواره</button>
+    <div id="hint">برای چرخاندن ماهواره، یک انگشت را روی مدل بکشید؛ برای بزرگ‌نمایی از دو انگشت استفاده کنید.</div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
+    const video = document.getElementById('camera');
+    const canvas = document.getElementById('three');
+    const status = document.getElementById('status');
+    const startBtn = document.getElementById('start');
+    const switchBtn = document.getElementById('switch');
+    const resetBtn = document.getElementById('reset');
+    const hideBtn = document.getElementById('hide');
+
+    let stream = null;
+    let facingMode = 'environment';
+    let model = null;
+    let modelVisible = true;
+    let dragging = false;
+    let previousX = 0, previousY = 0;
+    let previousPinch = 0;
+    let zoom = 1;
+
+    const scene = new THREE.Scene();
+    const camera3d = new THREE.PerspectiveCamera(35, window.innerWidth / window.innerHeight, 0.01, 100);
+    camera3d.position.set(0, 0, 5);
+    const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.setClearColor(0x000000, 0);
+
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x657080, 2.0));
+    const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
+    keyLight.position.set(3, 4, 5);
+    scene.add(keyLight);
+    const fillLight = new THREE.DirectionalLight(0x9bbcff, 1.0);
+    fillLight.position.set(-4, 1, -3);
+    scene.add(fillLight);
+
+    const loader = new GLTFLoader();
+    status.textContent = 'در حال بارگذاری مدل سه‌بعدی ماهواره...';
+    loader.load('./cubesat_no_wings.glb', (gltf) => {
+      model = gltf.scene;
+      const box = new THREE.Box3().setFromObject(model);
+      const center = box.getCenter(new THREE.Vector3());
+      model.position.sub(center);
+      const size = box.getSize(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z) || 1;
+      model.scale.setScalar(2.0 / maxDim);
+      model.rotation.set(-0.12, 0.45, 0);
+      scene.add(model);
+      status.textContent = 'مدل آماده است. با انگشت آن را بچرخانید.';
+      setTimeout(() => { if (status.textContent.startsWith('مدل آماده')) status.textContent = ''; }, 4500);
+    }, undefined, (error) => {
+      console.error(error);
+      status.textContent = 'بارگذاری مدل انجام نشد. اتصال اینترنت را بررسی و صفحه را دوباره بارگذاری کنید.';
+    });
+
+    async function startCamera() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        status.textContent = 'مرورگر به دوربین دسترسی نمی‌دهد. لینک باید با HTTPS باز شود.';
+        return;
+      }
+      try {
+        if (stream) stream.getTracks().forEach(t => t.stop());
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { facingMode: { ideal: facingMode } }
+        });
+        video.srcObject = stream;
+        await video.play();
+        status.textContent = '';
+      } catch (err) {
+        console.error(err);
+        status.textContent = 'دسترسی به دوربین انجام نشد. مجوز دوربین را در تنظیمات مرورگر فعال کنید.';
+      }
+    }
+
+    startBtn.addEventListener('click', startCamera);
+    switchBtn.addEventListener('click', async () => {
+      facingMode = facingMode === 'environment' ? 'user' : 'environment';
+      if (stream) await startCamera();
+    });
+    resetBtn.addEventListener('click', () => {
+      if (model) model.rotation.set(-0.12, 0.45, 0);
+      zoom = 1;
+      if (model) model.scale.setScalar(model.userData.baseScale || model.scale.x);
+    });
+    hideBtn.addEventListener('click', () => {
+      modelVisible = !modelVisible;
+      if (model) model.visible = modelVisible;
+      hideBtn.textContent = modelVisible ? 'پنهان‌کردن ماهواره' : 'نمایش ماهواره';
+    });
+
+    function pointerDown(e) {
+      dragging = true; previousX = e.clientX; previousY = e.clientY;
+      canvas.setPointerCapture?.(e.pointerId);
+    }
+    function pointerMove(e) {
+      if (!dragging || !model || !modelVisible) return;
+      const dx = e.clientX - previousX, dy = e.clientY - previousY;
+      model.rotation.y += dx * 0.009;
+      model.rotation.x += dy * 0.009;
+      previousX = e.clientX; previousY = e.clientY;
+    }
+    function pointerUp() { dragging = false; }
+    canvas.addEventListener('pointerdown', pointerDown);
+    canvas.addEventListener('pointermove', pointerMove);
+    canvas.addEventListener('pointerup', pointerUp);
+    canvas.addEventListener('pointercancel', pointerUp);
+
+    canvas.addEventListener('touchstart', (e) => {
+      if (e.touches.length === 2) {
+        previousPinch = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY
+        );
+      }
+    }, { passive: true });
+    canvas.addEventListener('touchmove', (e) => {
+      if (e.touches.length === 2 && model) {
+        const d = Math.hypot(
+          e.touches[0].clientX - e.touches[1].clientX,
+          e.touches[0].clientY - e.touches[1].clientY
+        );
+        if (previousPinch > 0) {
+          zoom = THREE.MathUtils.clamp(zoom * (d / previousPinch), 0.55, 2.5);
+          model.scale.setScalar(model.userData.baseScale * zoom);
+        }
+        previousPinch = d;
+        e.preventDefault();
+      }
+    }, { passive: false });
+    canvas.addEventListener('touchend', () => { previousPinch = 0; });
+
+    function resize() {
+      camera3d.aspect = window.innerWidth / window.innerHeight;
+      camera3d.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+    window.addEventListener('resize', resize);
+
+    function animate() {
+      requestAnimationFrame(animate);
+      renderer.render(scene, camera3d);
+    }
+    animate();
+
+    // Store the model's fitted scale after loading.
+    const originalAdd = scene.add.bind(scene);
+    scene.add = (...objects) => {
+      for (const obj of objects) {
+        if (obj === model && model) model.userData.baseScale = model.scale.x;
+      }
+      return originalAdd(...objects);
+    };
+  </script>
+</body>
+</html>
